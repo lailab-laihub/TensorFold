@@ -32,6 +32,8 @@ const Job = struct {
     request: *const api.SpeechRequest,
     sink: api.Sink,
     state: d3.kv_state.State = .{},
+    decoded: usize = 0,
+    next_chunk: usize = 0,
     samples: usize = 0,
     guard: api.speech_guard.Guard = .{},
     frame_length: usize = 0,
@@ -69,6 +71,8 @@ const Host = struct {
     failed: completion.State = .{},
     refs: Refs = .{},
     voices: @import("drama_host_voice.zig").Queue = .{},
+    codec_pending: if (is_cuda) ?PendingCodec else void = if (is_cuda) null else {},
+    const PendingCodec = struct { lane: usize, n: usize };
     const vtable: api.Engine.VTable = .{
         .info = info,
         .submit = submitText,
@@ -179,6 +183,18 @@ const Host = struct {
         };
         while (true) {
             h.lock();
+            // Voice encoding uses codec cuBLAS SGEMM on an idle lane; drain any in-flight codec before sharing workspace.
+            if (comptime is_cuda) if (h.voices.ask != null and h.codec_pending != null) {
+                const pending_lane = h.codec_pending.?.lane;
+                h.unlock();
+                h.finishPendingCodec() catch |err| {
+                    h.lock();
+                    h.failed.closed = true;
+                    h.unlock();
+                    h.finish(pending_lane, .failed, @errorName(err));
+                };
+                continue;
+            };
             if (Voice.step(h)) continue;
             const work = h.queue.next() orelse {
                 if (h.closing or h.failed.closed) {
@@ -192,10 +208,12 @@ const Host = struct {
             const cancelled = work.cancelled or h.closing or h.failed.closed;
             h.unlock();
             if (cancelled) {
+                h.clearPendingForLane(work.lane);
                 h.finish(work.lane, if (h.failed.closed) .failed else .cancelled, if (h.failed.closed) "speech engine closed after execution failure" else "");
                 continue;
             }
             h.advance(work) catch |err| {
+                h.clearPendingForLane(work.lane);
                 h.lock();
                 h.failed.closed = true;
                 h.unlock();
@@ -211,6 +229,7 @@ const Host = struct {
         const j = &h.jobs[i].?;
         const r = j.request;
         if (work.stage == .prompt) {
+            try h.finishPendingCodec();
             const conditional: Conditional = .{ .h = h, .lane = i };
             if (try d3.guidance.promptRound(if (lane.guide) |*g| g else null, r.unconditioned, r.cfg_gamma, !j.state.started, conditional)) {
                 try s.e.finishPrompt(r.frames);
@@ -228,8 +247,27 @@ const Host = struct {
         try s.e.download(s.e.frames_out + j.state.frames * 11 * 4, std.mem.asBytes(&frame));
         try h.produced(i, s.t, frame[0] == s.e.c.ids.eos);
     }
-    /// After a frame step: decodes its frame, or at end of speech the rest, and finishes the job if it ended.
-    fn produced(h: *Host, i: usize, t: anytype, eos: bool) !void {
+    fn clearPendingForLane(h: *Host, lane: usize) void {
+        if (comptime is_cuda) {
+            if (h.codec_pending) |p| if (p.lane == lane) {
+                h.codec_pending = null;
+            };
+        }
+    }
+
+    fn finishPendingCodec(h: *Host) !void {
+        if (comptime is_cuda) {
+            if (h.codec_pending) |p| {
+                h.codec_pending = null;
+                const j = &h.jobs[p.lane].?;
+                const t = h.sessions[p.lane].t;
+                try t.decodeFinish(p.n, .{ .ctx = j, .audio = copyAudio });
+                if (j.request.stream) j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
+            }
+        }
+    }
+
+    fn producedSync(h: *Host, i: usize, t: anytype, eos: bool) !void {
         const j = &h.jobs[i].?;
         const r = j.request;
         if (eos) {
@@ -243,6 +281,51 @@ const Host = struct {
         if (r.stream) j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
         if (j.guard.tripped) return h.finish(i, .silence, "");
         if (j.state.frames == r.max_frames) h.finish(i, .length, "");
+    }
+
+    /// After a frame step: decodes its frame (chunked and overlapped on CUDA when silence guard is off), or finishes at EOS.
+    fn produced(h: *Host, i: usize, t: anytype, eos: bool) !void {
+        if (comptime (!is_cuda or !@hasDecl(std.meta.Child(@TypeOf(t)), "decodeStart"))) return h.producedSync(i, t, eos);
+        const j = &h.jobs[i].?;
+        const r = j.request;
+        if (j.guard.limit > 0) return h.producedSync(i, t, eos);
+        const cuda_chunk: usize = 16;
+        if (eos) {
+            try h.finishPendingCodec();
+            if (j.decoded < j.state.frames) {
+                try t.flush(j.decoded, j.state.frames, .{ .ctx = j, .audio = copyAudio });
+                j.decoded = j.state.frames;
+                if (r.stream) j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
+            }
+            j.guard.endSpeech();
+            return h.finish(i, if (j.guard.tripped) .silence else .stop, "");
+        }
+        j.state.frames += 1;
+        if (j.next_chunk == 0) j.next_chunk = if (r.stream) 4 else cuda_chunk;
+        const avail = j.state.frames - j.decoded;
+        if (j.state.frames == r.max_frames) {
+            try h.finishPendingCodec();
+            if (j.decoded < j.state.frames) {
+                try t.flush(j.decoded, j.state.frames, .{ .ctx = j, .audio = copyAudio });
+                j.decoded = j.state.frames;
+                if (r.stream) j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
+            }
+            h.finish(i, .length, "");
+        } else if (avail >= j.next_chunk) {
+            try h.finishPendingCodec();
+            const n = @min(avail, cuda_chunk);
+            if (r.stream and j.decoded == 0) {
+                // Decode first streaming chunk synchronously so TTFA publishes immediately at frame 4.
+                try t.flush(0, n, .{ .ctx = j, .audio = copyAudio });
+                j.decoded = n;
+                j.sink.event(j.sink.ctx, j.id, &.{ .audio = j.samples });
+            } else {
+                try t.decodeStart(j.decoded, n);
+                h.codec_pending = .{ .lane = i, .n = n };
+                j.decoded += n;
+            }
+            if (r.stream) j.next_chunk = @min(cuda_chunk, j.next_chunk + @max(1, j.next_chunk / 4));
+        }
     }
     fn copyAudio(p: *anyopaque, samples: []const f32) !void {
         const j: *Job = @ptrCast(@alignCast(p));
@@ -347,7 +430,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, _: []const u8, 
             .device = o.device,
         }) else try h.sessions[0].e.fork();
         errdefer e.destroy();
-        const t = if (made == 0) try d3.tts.Tts.create(gpa, io, e, codec, 1) else try h.sessions[0].t.fork(e);
+        const t = if (made == 0) try d3.tts.Tts.create(gpa, io, e, codec, if (is_cuda) 16 else 1) else try h.sessions[0].t.fork(e);
         h.sessions[made] = .{ .e = e, .t = t };
         if (o.cfg_enabled) h.sessions[made].guide = Guide.create(e, o.cfg_batched) catch |err| {
             t.destroy();
