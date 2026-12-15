@@ -129,6 +129,12 @@ pub const Audio = struct {
         a.spans = try a.gpa.dupe(radio.Span, &.{.{ .at = at, .n = n, .row = 0, .image = 0 }});
     }
 
+    /// Whether prompt position `pos` falls inside one of this pass's audio spans.
+    pub fn covers(a: *const Audio, pos: usize) bool {
+        for (a.spans) |sp| if (pos >= sp.at and pos < sp.at + sp.n) return true;
+        return false;
+    }
+
     /// Prompt rows [lo, hi) embedded at `emb` take the audio rows they cross.
     pub fn splice(a: *const Audio, s: cuda.Stream, lo: usize, hi: usize, emb: u64) !void {
         if (a.spans.len == 0) return;
@@ -150,6 +156,11 @@ test "audio plan: clips in prompt order, rows back to back, a restored prefix's 
     try std.testing.expectEqual(radio.Span{ .at = 80, .n = 44, .row = 0, .image = 1 }, later[0]);
     const overlapping = [_]Clip{ .{ .samples = &one, .at = 43, .tokens = 24 }, .{ .samples = &two, .at = 50, .tokens = 44 } };
     try std.testing.expectError(error.AudioSpans, plan(a, &overlapping, 0));
+    var aud: Audio = .{ .gpa = a, .rows = undefined, .spans = all };
+    try std.testing.expect(!aud.covers(42));
+    try std.testing.expect(aud.covers(43));
+    try std.testing.expect(aud.covers(66));
+    try std.testing.expect(!aud.covers(67));
 }
 
 test "audio limit: an hour of audio's rows" {

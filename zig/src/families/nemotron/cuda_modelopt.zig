@@ -326,46 +326,53 @@ pub fn embed(L: *Loader, ck: *core.Checkpoint, c: Config) !W.Embed {
     return .{ .w = try L.raw("embed.weight", t), .n = c.vocab, .k = c.hidden, .bf16 = true };
 }
 
-/// A bf16 matrix made MLX affine-4 in groups of 64 on the host: the words, scales and biases the 4-bit loader reads.
-fn quantized(L: *Loader, t: Tensor, words: []u32, sc: []u16, bi: []u16) !void {
-    if (t.dtype != .bf16 or t.rank != 2 or t.dim(1) % host4.group != 0) return error.UnexpectedTensor;
-    const count = t.dim(0) * t.dim(1);
-    const raw = try L.gpa.alloc(u8, count * 2);
+/// A bf16 or scalar-scaled fp8 matrix made MLX affine-4 in groups of 64 on the host: the words, scales and biases the 4-bit loader reads.
+fn quantizedPart(L: *Loader, p: Part, words: []u32, sc: []u16, bi: []u16) !void {
+    if ((p.kind != .bf16 and p.kind != .fp8) or p.k % host4.group != 0) return error.UnexpectedTensor;
+    const count = p.n * p.k;
+    const elem_bytes: usize = if (p.kind == .bf16) 2 else 1;
+    const raw = try L.gpa.alloc(u8, count * elem_bytes);
     defer L.gpa.free(raw);
-    try L.src.read(raw, t.bytes);
+    try L.src.read(raw, p.w.bytes);
     const values = try L.gpa.alloc(f32, count);
     defer L.gpa.free(values);
-    for (values, 0..) |*v, i| v.* = host4.f32of(std.mem.readInt(u16, raw[2 * i ..][0..2], .little));
+    if (p.kind == .bf16) {
+        for (values, 0..) |*v, i| v.* = host4.f32of(std.mem.readInt(u16, raw[2 * i ..][0..2], .little));
+    } else {
+        var lut: [256]f32 = undefined;
+        for (0..256) |b| {
+            const x = core.quant.fp8.e4m3(@intCast(b)) * @as(f64, p.scale);
+            lut[b] = if (std.math.isFinite(x)) @floatCast(x) else 0;
+        }
+        for (raw, values) |b, *v| v.* = lut[b];
+    }
     host4.quantize(values, words, sc, bi);
 }
 
-/// `count` bf16 matrices [n, k] (`fmt` names each by pre and index) made 4-bit, stacked as the MLX loader reads them.
-fn stack4(L: *Loader, ck: *core.Checkpoint, comptime fmt: []const u8, pre: []const u8, count: usize, n: usize, k: usize) ![3]Tensor {
+/// `count` bf16 or fp8 matrices [n, k] (`fmt` names each prefix without `.weight`) made 4-bit, stacked as the MLX loader reads them.
+pub fn stack4(L: *Loader, ck: *core.Checkpoint, comptime fmt: []const u8, pre: []const u8, count: usize, n: usize, k: usize) ![3]Tensor {
     const per = n * k;
     const words = try L.keep(u32, count * per / 8);
     const sc = try L.keep(u16, count * per / host4.group);
     const bi = try L.keep(u16, count * per / host4.group);
     var buf: [192]u8 = undefined;
     for (0..count) |i| {
-        const t = try ck.get(try name(&buf, fmt, .{ pre, i }));
-        if (t.dim(0) != n or t.dim(1) != k) return error.UnexpectedTensor;
-        try quantized(L, t, words[i * per / 8 ..][0 .. per / 8], sc[i * per / host4.group ..][0 .. per / host4.group], bi[i * per / host4.group ..][0 .. per / host4.group]);
+        const p = try part(ck, try name(&buf, fmt, .{ pre, i }));
+        if (p.n != n or p.k != k) return error.UnexpectedTensor;
+        try quantizedPart(L, p, words[i * per / 8 ..][0 .. per / 8], sc[i * per / host4.group ..][0 .. per / host4.group], bi[i * per / host4.group ..][0 .. per / host4.group]);
     }
     return .{ W.made(.u32, count * n, k / 8, std.mem.sliceAsBytes(words)), W.made(.bf16, count * n, k / host4.group, std.mem.sliceAsBytes(sc)), W.made(.bf16, count * n, k / host4.group, std.mem.sliceAsBytes(bi)) };
 }
 
-/// One bf16 matrix `{pre}{mid}.weight` made 4-bit.
-fn one4(L: *Loader, ck: *core.Checkpoint, pre: []const u8, mid: []const u8) ![3]Tensor {
+/// One bf16 or fp8 matrix `{pre}{mid}.weight` made 4-bit.
+pub fn one4(L: *Loader, ck: *core.Checkpoint, pre: []const u8, mid: []const u8) ![3]Tensor {
     var buf: [192]u8 = undefined;
-    const t = try ck.get(try name(&buf, "{s}{s}.weight", .{ pre, mid }));
-    if (t.rank != 2) return error.UnexpectedTensor;
-    const n = t.dim(0);
-    const k = t.dim(1);
-    const words = try L.keep(u32, n * k / 8);
-    const sc = try L.keep(u16, n * k / host4.group);
-    const bi = try L.keep(u16, n * k / host4.group);
-    try quantized(L, t, words, sc, bi);
-    return .{ W.made(.u32, n, k / 8, std.mem.sliceAsBytes(words)), W.made(.bf16, n, k / host4.group, std.mem.sliceAsBytes(sc)), W.made(.bf16, n, k / host4.group, std.mem.sliceAsBytes(bi)) };
+    const p = try part(ck, try name(&buf, "{s}{s}", .{ pre, mid }));
+    const words = try L.keep(u32, p.n * p.k / 8);
+    const sc = try L.keep(u16, p.n * p.k / host4.group);
+    const bi = try L.keep(u16, p.n * p.k / host4.group);
+    try quantizedPart(L, p, words, sc, bi);
+    return .{ W.made(.u32, p.n, p.k / 8, std.mem.sliceAsBytes(words)), W.made(.bf16, p.n, p.k / host4.group, std.mem.sliceAsBytes(sc)), W.made(.bf16, p.n, p.k / host4.group, std.mem.sliceAsBytes(bi)) };
 }
 
 /// The MTP head (bf16 in these checkpoints) made affine-4 as the MLX one is; the draft head is lm_head's NVFP4 rows.
@@ -380,8 +387,8 @@ pub fn mtp(L: *Loader, ck: *core.Checkpoint, c: Config) !void {
     const s_down = try one4(L, ck, p1, "shared_experts.down_proj");
     moe_.experts = .{
         .format = .affine4,
-        .up = try L.packExperts("mtp.moe.experts.up", try stack4(L, ck, "{s}experts.{d}.up_proj.weight", p1, c.experts, c.expert_width, c.hidden), s_up, false, e, c.expert_width, c.hidden),
-        .down = try L.packExperts("mtp.moe.experts.down", try stack4(L, ck, "{s}experts.{d}.down_proj.weight", p1, c.experts, c.hidden, c.expert_width), s_down, true, e, c.hidden, c.expert_width),
+        .up = try L.packExperts("mtp.moe.experts.up", try stack4(L, ck, "{s}experts.{d}.up_proj", p1, c.experts, c.expert_width, c.hidden), s_up, false, e, c.expert_width, c.hidden),
+        .down = try L.packExperts("mtp.moe.experts.down", try stack4(L, ck, "{s}experts.{d}.down_proj", p1, c.experts, c.hidden, c.expert_width), s_down, true, e, c.hidden, c.expert_width),
         .experts = e,
         .width = c.expert_width,
         .dims = c.hidden,
@@ -441,4 +448,85 @@ pub fn fp8DraftHead(L: *Loader, ck: *core.Checkpoint, c: Config) !void {
     L.w.draft_head = .{ .fp8 = w };
     try W.draftIds(L, ids);
     L.w.draft_coverage = try .init(L.gpa, c.vocab, ids); // the whole head stays resident: streams draft on either
+}
+
+/// Opt-in FP8 quantization of a BF16 lm_head / draft_head at load time (`TF_NEMOTRON_HEAD_FP8=1`).
+pub fn headFp8Enabled() bool {
+    return @import("sys").environment.read(bool, "TF_NEMOTRON_HEAD_FP8", false) catch false;
+}
+
+const e4m3_pos: [127]f64 = blk: {
+    @setEvalBranchQuota(10000);
+    var table: [127]f64 = undefined;
+    for (0..127) |i| table[i] = core.quant.fp8.e4m3(@intCast(i));
+    break :blk table;
+};
+
+/// Nearest finite F8_E4M3 code for `x` (ties to even, saturating at +-448).
+pub fn encodeE4m3(x: f64) u8 {
+    if (!std.math.isFinite(x)) return if (std.math.isNan(x)) 0 else if (x > 0) 0x7e else 0xfe;
+    const a = @abs(x);
+    if (a == 0) return 0;
+    const sign: u8 = if (x < 0) 0x80 else 0;
+    if (a >= e4m3_pos[126]) return sign | 0x7e;
+    var lo: usize = 0;
+    var hi: usize = 126;
+    while (lo + 1 < hi) {
+        const mid = (lo + hi) / 2;
+        if (e4m3_pos[mid] <= a) lo = mid else hi = mid;
+    }
+    const dl = a - e4m3_pos[lo];
+    const dh = e4m3_pos[hi] - a;
+    const pick = if (dl < dh) lo else if (dh < dl) hi else if (lo & 1 == 0) lo else hi;
+    return sign | @as(u8, @intCast(pick));
+}
+
+/// Scalar-scaled F8_E4M3 lane weight from raw BF16 [n, k] bytes (`act = 0`: lane BF16xFP8 path).
+pub fn bf16ToFp8(L: *Loader, label: []const u8, raw_bf16: []const u8, n: usize, k: usize) !kern.QLinear {
+    const m = try kernels(L);
+    if (k % 64 != 0 or raw_bf16.len != n * k * 2) return error.UnexpectedTensor;
+    const count = n * k;
+    var max_abs: f64 = 0;
+    for (0..count) |i| {
+        const bits = std.mem.readInt(u16, raw_bf16[2 * i ..][0..2], .little);
+        const a = @abs(@as(f64, host4.f32of(bits)));
+        if (std.math.isFinite(a) and a > max_abs) max_abs = a;
+    }
+    const scale: f32 = if (max_abs > 0) @floatCast(max_abs / 448.0) else 1.0;
+    const inv_scale: f64 = 1.0 / @as(f64, scale);
+    var lut: [65536]u8 = undefined;
+    for (0..65536) |bits| {
+        lut[bits] = encodeE4m3(@as(f64, host4.f32of(@intCast(bits))) * inv_scale);
+    }
+    const q8 = try L.staging(count);
+    for (q8, 0..) |*dst, i| {
+        const bits = std.mem.readInt(u16, raw_bf16[2 * i ..][0..2], .little);
+        dst.* = lut[bits];
+    }
+    const base = try L.tmp(count);
+    try L.ops.upload(base, q8);
+    var buf: [128]u8 = undefined;
+    const out = try L.alloc(try name(&buf, "{s}.weight", .{label}), cuda.modelopt.padded(n) * k);
+    try m.pack.fp8Lane(L.ops.s, base, out, n, k);
+    return .{ .fp8 = cuda.modelopt.fp8Weight(out, scale, n, k) };
+}
+
+/// Scalar-scaled F8_E4M3 head loaded from a BF16 `lm_head` tensor (or native `dense` if already quantized).
+pub fn fp8Head(L: *Loader, ck: *core.Checkpoint, label: []const u8, pre: []const u8) !kern.QLinear {
+    const p = try part(ck, pre);
+    if (p.kind != .bf16) return dense(L, ck, label, &.{pre});
+    const raw = try L.gpa.alloc(u8, p.n * p.k * 2);
+    defer L.gpa.free(raw);
+    try L.src.read(raw, p.w.bytes);
+    return bf16ToFp8(L, label, raw, p.n, p.k);
+}
+
+test "encodeE4m3 round-trips finite codes" {
+    for (0..256) |b| {
+        const code: u8 = @intCast(b);
+        if (code & 0x7f == 0x7f) continue;
+        const val = core.quant.fp8.e4m3(code);
+        const want: u8 = if (code == 0x80) 0 else code;
+        try std.testing.expectEqual(want, encodeE4m3(val));
+    }
 }
