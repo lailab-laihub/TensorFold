@@ -6,6 +6,8 @@ const Allocator = std.mem.Allocator;
 pub const limit: usize = 1 << 20;
 /// The diffusers class MOSS-Image serves; no other checkpoint opens as the picture engine.
 pub const moss_image_class = "MOSSImagePipeline";
+pub const ideogram46_class = "Ideogram46Pipeline";
+pub const qwen_image21_class = "QwenImage21Pipeline";
 
 /// What a pipeline makes, and so what the CLI reports and the backend must serve.
 pub const Kind = enum { image, video };
@@ -40,6 +42,31 @@ pub const pipelines = [_]Pipeline{
             .{ .name = "transformer", .markers = config },
             .{ .name = "text_encoder", .markers = config },
             .{ .name = "tokenizer", .markers = tokenizer_files },
+            .{ .name = "vae", .markers = config },
+            .{ .name = "scheduler", .markers = scheduler_files },
+        },
+    },
+    .{
+        .class_name = ideogram46_class,
+        .kind = .image,
+        .backend_ready = true,
+        .backend_note = "served natively on CUDA",
+        .components = &.{
+            .{ .name = "transformer", .markers = config },
+            .{ .name = "text_encoder", .markers = config },
+            .{ .name = "tokenizer", .markers = tokenizer_files },
+            .{ .name = "vae", .markers = config },
+            .{ .name = "scheduler", .markers = scheduler_files },
+        },
+    },
+    .{
+        .class_name = qwen_image21_class,
+        .kind = .image,
+        .backend_ready = true,
+        .backend_note = "served natively on CUDA",
+        .components = &.{
+            .{ .name = "transformer", .markers = config },
+            .{ .name = "text_encoder", .markers = config },
             .{ .name = "vae", .markers = config },
             .{ .name = "scheduler", .markers = scheduler_files },
         },
@@ -111,6 +138,14 @@ pub fn find(class_name: []const u8) ?*const Pipeline {
 
 pub fn isMossImage(p: *const Pipeline) bool {
     return std.mem.eql(u8, p.class_name, moss_image_class);
+}
+
+pub fn isIdeogram46(p: *const Pipeline) bool {
+    return std.mem.eql(u8, p.class_name, ideogram46_class);
+}
+
+pub fn isQwenImage21(p: *const Pipeline) bool {
+    return std.mem.eql(u8, p.class_name, qwen_image21_class);
 }
 
 /// The registered class `dir`'s model_index.json names, its unknown class, or a broken index; `.none` without one.
