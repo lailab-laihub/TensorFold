@@ -176,6 +176,12 @@ pub const kernels = [_]Kernel{
     .{ .name = "ideogram46", .flags = glue }, // ours: Ideogram 4.6 DiT/TE norms, MRoPE D=256 and BF16 FA2
     .{ .name = "ideogram46_vae", .flags = glue }, // ours: Ideogram 4.6 Flux2 2D VAE GroupNorm32, im2col, softmax
     .{ .name = "ideogram46_nvfp4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // ours: Ideogram 4.6 1-pass NVFP4 and D=256 MXFP8 FA2
+    .{ .name = "h3_audio_vae", .flags = glue }, // ours: MiniMax-H3 BigVGAN 32 kHz stereo Audio VAE fused SnakeBeta and im2col
+    .{ .name = "h3_video_vae", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: MiniMax-H3 36-layer ViT3D Video VAE FP16 FA2 D=64 and 3D RoPE
+    .{ .name = "h3_video_dit", .flags = glue }, // ours: MiniMax-H3 50-layer Video+Audio DiT modulated norms, RoPE and patchify
+    .{ .name = "h3_video_vsa", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // ours: MiniMax-H3 sm_121a Block-Sparse MXFP8 FA2 + VSA
+    .{ .name = "h3_video_te", .flags = &.{"-O3"} }, // ours: MiniMax-H3 Qwen3-VL-32B TE + Vision Tower
+    .{ .name = "h3_video_vae_enc", .flags = &.{"-O3"} }, // ours: MiniMax-H3 I2V Video VAE EncoderFCN3D
     .{ .name = "nemo_audio", .flags = glue }, // ours: Nemotron Transcribe's audio encoder glue and head-64 attention
     .{ .name = "moss_image_decoder", .flags = glue }, // ours: MOSS-Image's fp32 decoder (unpack, convolutions, norms)
     .{ .name = "moss_image_encoder", .flags = glue }, // ours: MOSS-Image's prompt encoder (Qwen3.5 norms, rotary, delta rule)
